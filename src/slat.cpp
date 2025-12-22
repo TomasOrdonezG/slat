@@ -19,16 +19,6 @@
 #include <vector>
 
 using JointID = size_t;
-using LinkID = size_t;
-
-struct Link
-{
-    Link(JointID jointA, JointID jointB, float length) : a(jointA), b(jointB), length(length) {}
-
-    JointID a;
-    JointID b;
-    float length;
-};
 
 struct Joint
 {
@@ -38,14 +28,11 @@ struct Joint
         circ.setRadius(radius);
     }
 
-    size_t degree() const { return links.size(); }
-
-    std::vector<LinkID> links;
     sf::Vector2f pos;
-    sf::Vector2f plantedPos;
     sf::CircleShape circ;
-    bool planted = false;
     const float radius;
+    const float mass = 1.f;
+    sf::Color fillColor = sf::Color::Black;
 };
 
 /**
@@ -64,6 +51,8 @@ public:
     {
         mJoints.emplace_back(radius);
         mJoints[0].pos = position;
+        mAdj.emplace_back();
+        mAnchorID = 0;
     }
 
     /**
@@ -72,24 +61,40 @@ public:
      */
     void draw(sf::RenderWindow *window)
     {
-        // Draw links
-        for (auto &link : mLinks)
-        {
-            sf::VertexArray line(sf::PrimitiveType::Lines, 2);
-            line[0].position = mJoints[link.a].pos;
-            line[1].position = mJoints[link.b].pos;
-            window->draw(line);
-        }
+        if (mJoints.empty()) return;
 
-        // Draw joints
-        for (auto &joint : mJoints)
+        // DFS for drawing
+        std::vector<bool> visited(mJoints.size(), false);
+        std::function<void(JointID)> drawJointDFS = [&](JointID parentID)
         {
+            const Joint &parent = mJoints[parentID];
+
+            // Draw links and children
+            for (auto &p : mAdj[parentID])
+            {
+                JointID childID = p.first;
+                if (visited[childID]) continue;
+                const Joint &child = mJoints[p.first];
+
+                sf::VertexArray line(sf::PrimitiveType::Lines, 2);
+                line[0].position = parent.pos;
+                line[1].position = child.pos;
+                window->draw(line);
+
+                visited[childID] = true;
+                drawJointDFS(childID);
+            }
+
+            // Draw parent circle
+            Joint &joint = mJoints[parentID];
             joint.circ.setOutlineThickness(2.f);
             joint.circ.setOutlineColor(mOutlineColor);
-            joint.circ.setFillColor(joint.planted ? mPlantedColor : mCircleColor);
+            joint.circ.setFillColor(parentID == mAnchorID ? mPlantedColor : joint.fillColor);
             joint.circ.setPosition(joint.pos);
             window->draw(joint.circ);
-        }
+        };
+        visited[0] = true;
+        drawJointDFS(0);
     }
 
     /**
@@ -107,20 +112,15 @@ public:
         // Create new joint
         JointID newJointID = mJoints.size();
         mJoints.emplace_back(endRadius);
+        mAdj.emplace_back();
 
-        // Create link
-        LinkID linkID = mLinks.size();
-        mLinks.emplace_back(neighbourID, newJointID, linkLength);
-
-        // Get both joints
-        Joint &neighbour = mJoints[neighbourID];
-        Joint &newJoint = mJoints[newJointID];
-
-        // Add link to adjacency lists
-        neighbour.links.push_back(linkID);
-        newJoint.links.push_back(linkID);
+        // Add to adjacency lists
+        mAdj[neighbourID].push_back({newJointID, linkLength});
+        mAdj[newJointID].push_back({neighbourID, linkLength});
 
         // Compute position of endjoint
+        Joint &neighbour = mJoints[neighbourID];
+        Joint &newJoint = mJoints[newJointID];
         newJoint.pos = neighbour.pos + linkLength * sf::Vector2f(cos(linkAngle.asRadians()),
                                                                  sin(linkAngle.asRadians()));
 
@@ -148,328 +148,195 @@ public:
     }
 
     /**
-     * @brief	Set the colors used to draw the Slat.
-     * @param	outlineColor    Joint outline color.
-     * @param	circleColor     Non-planted joint fill color.
-     * @param	plantedColor    Planted joint fill color.
+     * @brief	Set the anchor joint.
+     * @param	jointID	    ID of the new anchor joint.
      */
-    void setColors(sf::Color outlineColor, sf::Color circleColor, sf::Color plantedColor)
-    {
-        mCircleColor = circleColor;
-        mOutlineColor = outlineColor;
-        mPlantedColor = plantedColor;
-    }
-
-    /**
-     * @brief	Toggle planted state of a given joint (must be a leaf).
-     * @param	jointID	ID of the joint to toggle.
-     */
-    void togglePlanted(JointID jointID)
+    void setAnchor(JointID jointID)
     {
         assert(jointID < mJoints.size());
-        if (mJoints[jointID].degree() > 1) return;
-
-        Joint &joint = mJoints[jointID];
-        joint.planted = !joint.planted;
-        if (joint.planted)
-        {
-            joint.plantedPos = joint.pos;
-        }
+        mAnchorID = jointID;
     }
 
     /**
      * @brief	Restores a link between two joints.
      * @param	anchorID	Joint ID of the anchor (the joint that doesn't move).
-     * @param	targetID	Joint ID of the target (the joint that moves).
+     * @param	otherID     Joint ID of the other (the joint that moves).
      * @param	length	    Target length between anchor and target joints.
      */
-    void restoreLink(JointID anchorID, JointID targetID, float length)
+    void restoreLink(JointID anchorID, JointID otherID, float length)
     {
         assert(anchorID < mJoints.size());
-        assert(targetID < mJoints.size());
+        assert(otherID < mJoints.size());
         const Joint &anchor = mJoints[anchorID];
-        Joint &target = mJoints[targetID];
+        Joint &other = mJoints[otherID];
 
-        sf::Vector2f d = target.pos - anchor.pos;
-        target.pos = anchor.pos + length * d.normalized();
+        sf::Vector2f d = other.pos - anchor.pos;
+        sf::Vector2f targetPos = anchor.pos + length * d.normalized();
+
+        // other.pos = targetPos;
+        const float alpha = other.mass / (anchor.mass + other.mass);
+        other.pos = other.pos * alpha + targetPos * (1.f - alpha);
     }
 
     /**
-     * @def Anchor:         A vertex that is degree larger than 2 or degree 1 and planted.
-     * @def Chain:          A path from a planted leaf to the end effector.
-     * @def Tree core:      C(T): Subtree resulting from the union of all chains.
-     * @def Loose branch:   A tree in the forest T-C(T).
-     * @def Loose root:     Vertex in T that is a leaf of a loose branch with parent in C(T).
-     * @def Layer n:        Set of vertices in C(T) with n-1 anchors in the path to end effector.
-     *                      End effector is the only vertex in layer 0.
-     * @def Layer boundary: The set of all anchors with degree > 1 and the end effector.
+     * @brief	Move a joint to a target position.
+     * @param	endEffectorID	Joint ID of the joint to move.
+     * @param	targetPos	    Target position of the end effector.
      */
     void move(JointID endEffectorID, sf::Vector2f targetPos)
     {
         assert(endEffectorID < mJoints.size());
+        sf::Vector2f originalAnchorPos = mJoints[mAnchorID].pos;
 
-        // * STAGE 1: Build parent and children adjacency representations
-
-        // Joint -> parent and Joint -> children representations with end effector as root
-        std::vector<std::pair<JointID, float>> jointToParent(mJoints.size());
-        std::vector<std::vector<std::pair<JointID, float>>> jointToChildren(mJoints.size());
-
-        // BFS to build data structures
-        std::queue<JointID> q;
-        q.push(endEffectorID);
+        // 1. Find chain from end effector to anchor
+        std::vector<std::pair<JointID, float>> chainChild(mJoints.size());
+        std::vector<std::pair<JointID, float>> parent(mJoints.size());
         std::vector<bool> visited(mJoints.size(), false);
-        visited[endEffectorID] = true;
-        while (!q.empty())
+        std::function<bool(JointID)> dfs = [&](JointID currID)
         {
-            JointID parentID = q.front();
-            q.pop();
-            assert(visited[parentID]);
-
-            // Queue children to be searched
-            assert(jointToChildren[parentID].empty());
-            for (LinkID linkID : mJoints[parentID].links)
+            mJoints[currID].fillColor = sf::Color::Black; // ! DEBUG
+            bool inChain = currID == mAnchorID;
+            for (const auto &p : mAdj[currID])
             {
-                const Link &link = mLinks[linkID];
-                JointID childID = (link.a == parentID) ? link.b : link.a;
+                JointID childID = p.first;
                 if (visited[childID]) continue;
-
-                // Update parent-child relationship in data structures
-                jointToParent[childID] = {parentID, link.length};
-                jointToChildren[parentID].push_back({childID, link.length});
-
                 visited[childID] = true;
-                q.push(childID);
-            }
-        }
 
-        // * STAGE 2: Find core and loose roots
-
-        // Joint to in-core look up table
-        std::vector<bool> inCore(mJoints.size(), false);
-        inCore[endEffectorID] = true;
-
-        // Vector of all loose roots
-        std::vector<JointID> looseRoots;
-        looseRoots.reserve(mJoints.size());
-
-        // DFS to find core and loose roots
-        std::function<void(JointID)> DFS = [&](JointID parentID)
-        {
-            const Joint &parent = mJoints[parentID];
-
-            // Base case is when a planted leaf is reached
-            if (parent.planted)
-            {
-                assert(parent.degree() == 1);
-                inCore[parentID] = true;
-            }
-
-            // Search children
-            for (auto &p : jointToChildren[parentID])
-            {
-                JointID childID = p.first;
-                DFS(childID);
-
-                // If child is in the core, parent must be part of a chain, thus also in the core
-                if (inCore[childID])
+                parent[childID] = {currID, p.second};
+                if (dfs(childID))
                 {
-                    inCore[parentID] = true;
+                    mJoints[currID].fillColor = sf::Color::Green; // ! DEBUG
+                    inChain = true;
+                    chainChild[currID] = p;
                 }
             }
-
-            // Check if any children are loose roots
-            if (inCore[parentID])
-            {
-                for (auto &p : jointToChildren[parentID])
-                {
-                    JointID childID = p.first;
-                    if (!inCore[childID])
-                    {
-                        looseRoots.push_back(childID);
-                    }
-                }
-            }
+            return inChain;
         };
-        DFS(endEffectorID);
+        chainChild[mAnchorID] = {mAnchorID, 0.f};
+        parent[endEffectorID] = {endEffectorID, 0.f};
+        visited[endEffectorID] = true;
+        dfs(endEffectorID);
 
-        // * STAGE 3: Build parent -> children representation for the core
-        std::vector<std::vector<JointID>> jointToChildrenCore(mJoints.size());
-        for (JointID parentID = 0; parentID < mJoints.size(); parentID++)
+        // 2. FABRIK
+        sf::Vector2f originaEndPos = mJoints[endEffectorID].pos;
+        static constexpr int ITERS = 1;
+        for (int i = 0; i < ITERS; i++)
         {
-            if (!inCore[parentID]) continue;
-            jointToChildrenCore[parentID].reserve(jointToChildren[parentID].size());
-            for (auto &p : jointToChildren[parentID])
+            if (endEffectorID == mAnchorID)
             {
-                JointID childID = p.first;
-                if (inCore[childID])
-                {
-                    jointToChildrenCore[parentID].push_back(childID);
-                }
+                mJoints[endEffectorID].pos = originalAnchorPos;
             }
-        }
-
-        // * STAGE 4: Find layers and anchors
-
-        // Maps a layer to a vector of all the anchors in that layer
-        std::vector<std::vector<JointID>> layerToAnchors;
-
-        // Maps a joint ID to the layer it's in (if in the tree core)
-        std::vector<int> jointToLayer(mJoints.size(), -1);
-        jointToLayer[endEffectorID] = 0;
-
-        // Joint to layer-boundary look up table
-        std::vector<bool> inLayerBoundary(mJoints.size(), false);
-        inLayerBoundary[endEffectorID] = true;
-
-        // BFS to build data structures
-        q = std::queue<JointID>();
-        q.push(endEffectorID);
-        while (!q.empty())
-        {
-            JointID parentID = q.front();
-            q.pop();
-            assert(inCore[parentID]);
-            const Joint &parent = mJoints[parentID];
-
-            // Check for anchor
-            int layer = jointToLayer[parentID];
-            assert(layer >= 0);
-            size_t numCoreChildren = jointToChildrenCore[parentID].size();
-            bool isAnchor = (numCoreChildren > 1 || parent.planted) && parentID != endEffectorID;
-            if (isAnchor)
+            else
             {
-                layer++;
-                if (layer >= static_cast<int>(layerToAnchors.size()))
-                {
-                    layerToAnchors.resize(layer + 1);
-                }
-                assert(layer < layerToAnchors.size());
-                layerToAnchors[layer].push_back(parentID);
-                inLayerBoundary[parentID] = true;
+                mJoints[endEffectorID].pos = targetPos;
             }
 
-            // Queue children to be searched
-            for (JointID childID : jointToChildrenCore[parentID])
-            {
-                jointToLayer[childID] = layer;
-                q.push(childID);
-            }
-        }
-
-        // TODO: Put above in another function and just return these:
-        // jointToChildren;
-        // inCore;
-        // layerToAnchors;
-        // jointToParent;
-        // looseRoots;
-
-        // TODO: FABRIK on multiple roots and one end effector:
-        // Iterate:
-        //   Forward pass:
-        //     Place end effector to target position
-        //     BFS and pull C(T) toward end effector FABRIK style (jointToChildren, inCore)
-        //   Backward pass:
-        //     For each layer L from highest to lowest (layerToAnchors):
-        //       For each anchor A in this layer:
-        //         If A is a planted leaf then set A.pos = A.plantedPos
-        //       Iterate:
-        //         For each anchor A in this layer:
-        //           Traverse from A upwards towards anchor in previous layer (jointToParent):
-        //             Pull toward anchor A FABRIK style
-        // For each loose root R (looseRoots):
-        //   p(R) <- parent of R in C(T) (jointToParent)
-        //   DFS from R towards its children and pull FABRIK style (jointToChildren)
-
-        static constexpr int OUTER_ITERS = 1;
-        static constexpr int INNER_ITERS = 100;
-        for (int i = 0; i < OUTER_ITERS; i++)
-        {
             // Forward pass
-            mJoints[endEffectorID].pos = targetPos;
-            q = std::queue<JointID>();
-            q.push(endEffectorID);
-            while (!q.empty())
+            JointID currChainID = endEffectorID;
+            while (currChainID != mAnchorID)
             {
-                JointID parentID = q.front();
-                q.pop();
-                for (auto &[childID, length] : jointToChildren[parentID])
-                {
-                    assert(childID < inCore.size());
-                    if (!inCore[childID]) continue;
-                    restoreLink(parentID, childID, length);
-                    q.push(childID);
-                }
+                JointID nextChainID = chainChild[currChainID].first;
+                float lengthToNext = chainChild[currChainID].second;
+                restoreLink(currChainID, nextChainID, lengthToNext);
+                currChainID = nextChainID;
             }
 
             // Backward pass
-            for (auto iter = layerToAnchors.rbegin(); iter != layerToAnchors.rend(); ++iter)
+            mJoints[mAnchorID].pos = originalAnchorPos;
+            currChainID = mAnchorID;
+            while (currChainID != endEffectorID)
             {
-                // Plant planted anchors in this layer
-                std::vector<JointID> &anchorIDs = *iter;
-                for (JointID anchorID : anchorIDs)
-                {
-                    assert(anchorID < mJoints.size());
-                    assert(inCore[anchorID]);
-                    Joint &anchor = mJoints[anchorID];
-                    if (anchor.planted)
-                    {
-                        anchor.pos = anchor.plantedPos;
-                    }
-                }
+                JointID nextChainID = parent[currChainID].first;
+                float lengthToNext = parent[currChainID].second;
+                restoreLink(currChainID, nextChainID, lengthToNext);
+                currChainID = nextChainID;
+            }
+        }
 
-                // Restore links up to previous layer
-                for (int i = 0; i < INNER_ITERS; i++)
+        // 3. Push body if end effector is anchored
+        if (endEffectorID == mAnchorID)
+        {
+            sf::Vector2f solvedEndPos = mJoints[endEffectorID].pos;
+            sf::Vector2f attemptDelta = solvedEndPos - targetPos;
+            if (attemptDelta.lengthSquared() > 1e-8f)
+            {
+                for (JointID jointID = 0; jointID < mJoints.size(); jointID++)
                 {
-                    for (JointID anchorID : anchorIDs)
-                    {
-                        JointID currAnchorID = anchorID;
-                        do
-                        {
-                            auto &[parentID, length] = jointToParent[currAnchorID];
-                            assert(parentID < mJoints.size());
-                            assert(inCore[parentID]);
-                            restoreLink(currAnchorID, parentID, length);
-                            currAnchorID = parentID;
-                        } while (!inLayerBoundary[currAnchorID]);
-                    }
+                    if (jointID == mAnchorID) continue;
+                    mJoints[jointID].pos += attemptDelta;
                 }
             }
         }
 
-        // Restore loose branches
-        for (JointID looseRootID : looseRoots)
+        // 4. Reattach lose branches
+        JointID currChainID = endEffectorID;
+        while (true)
         {
-            // Restore link to parent in core
-            assert(looseRootID < mJoints.size());
-            assert(!inCore[looseRootID]);
-            auto &[parentInCoreID, length] = jointToParent[looseRootID];
-            assert(inCore[parentInCoreID]);
-            restoreLink(parentInCoreID, looseRootID, length);
+            JointID nextChainID = chainChild[currChainID].first;
+            JointID prevChainID = parent[currChainID].first;
 
-            // Forward pass on the rest of the loose branch
-            q = std::queue<JointID>();
-            q.push(looseRootID);
-            while (!q.empty())
+            // FABRIK forward pass on each child of current chain joint that is not in the chain
+            for (const auto &p : mAdj[currChainID])
             {
-                JointID parentID = q.front();
-                q.pop();
-                for (auto &[childID, length] : jointToChildren[parentID])
+                // Skip child if it's in the chain
+                JointID looseRootID = p.first;
+                if (looseRootID == nextChainID || looseRootID == prevChainID)
                 {
-                    assert(!inCore[childID]);
-                    restoreLink(parentID, childID, length);
-                    q.push(childID);
+                    continue;
+                }
+
+                mJoints[looseRootID].fillColor = sf::Color::Magenta; // ! DEBUG
+                restoreLink(currChainID, looseRootID, p.second);
+
+                visited = std::vector<bool>(mJoints.size(), false);
+                std::queue<JointID> q;
+                visited[currChainID] = true;
+                visited[looseRootID] = true;
+                q.push(looseRootID);
+                while (!q.empty())
+                {
+                    JointID currID = q.front();
+                    q.pop();
+                    for (const auto &p : mAdj[currID])
+                    {
+                        JointID childID = p.first;
+                        if (visited[childID]) continue;
+
+                        restoreLink(currID, childID, p.second);
+
+                        visited[childID] = true;
+                        q.push(childID);
+                    }
                 }
             }
+
+            if (currChainID == mAnchorID) break;
+            currChainID = nextChainID;
         }
 
-        // Move entire body if end effector is planted
-        Joint &endEffector = mJoints[endEffectorID];
-        if (endEffector.planted)
+        mJoints[endEffectorID].fillColor = sf::Color::Blue;
+    }
+
+    /**
+     * @brief	Restore all link lengths from the anchor.
+     */
+    void update()
+    {
+        std::vector<bool> visited(mJoints.size(), false);
+        std::queue<JointID> q;
+        visited[mAnchorID] = true;
+        q.push(mAnchorID);
+        while (!q.empty())
         {
-            sf::Vector2f d = endEffector.plantedPos - targetPos;
-            for (Joint &joint : mJoints)
+            JointID currID = q.front();
+            q.pop();
+            for (const auto &p : mAdj[currID])
             {
-                joint.pos += d;
+                JointID childID = p.first;
+                if (visited[childID]) continue;
+                restoreLink(currID, childID, p.second);
+                visited[childID] = true;
+                q.push(childID);
             }
         }
     }
@@ -487,7 +354,7 @@ public:
             JointID randID = rand(0, mJoints.size() - 1);
             if (rand(0, 5) == 0)
             {
-                togglePlanted(randID);
+                setAnchor(randID);
             }
             else
             {
@@ -500,9 +367,10 @@ public:
 
 private:
     std::vector<Joint> mJoints;
-    std::vector<Link> mLinks;
+    std::vector<std::vector<std::pair<JointID, float>>> mAdj;
 
-    sf::Color mCircleColor = sf::Color::Black;
+    JointID mAnchorID;
+
     sf::Color mOutlineColor = sf::Color::White;
     sf::Color mPlantedColor = sf::Color::Red;
 
@@ -530,7 +398,17 @@ public:
         while (mWindow.isOpen())
         {
             handleEvents();
-            mSlat->randUpdate();
+
+            if (mSelectedJointID != -1)
+            {
+                mSlat->move(mSelectedJointID, sf::Vector2f{sf::Mouse::getPosition()});
+            }
+            else
+            {
+                mSlat->update();
+            }
+
+            // mSlat->randUpdate();
             draw();
         }
     }
@@ -558,32 +436,20 @@ private:
 
     void onLeftDown(sf::Vector2f pos) { mSelectedJointID = mSlat->getJointAt(pos); }
 
-    void onLeftUp(sf::Vector2f pos)
-    {
-        // if (mSelectedJointID != -1)
-        // {
-        //     mSlat->move(mSelectedJointID, pos);
-        // }
-    }
+    void onLeftUp(sf::Vector2f pos) { mSelectedJointID = -1; }
 
     void onRightDown(sf::Vector2f pos)
     {
         int jointToPlant = mSlat->getJointAt(pos);
         if (jointToPlant != -1)
         {
-            mSlat->togglePlanted(jointToPlant);
+            mSlat->setAnchor(jointToPlant);
         }
     }
 
     void onRightUp(sf::Vector2f pos) {}
 
-    void onMouseMove(sf::Vector2f pos)
-    {
-        if (mMouse.leftDown && mSelectedJointID != -1)
-        {
-            mSlat->move(mSelectedJointID, pos);
-        }
-    }
+    void onMouseMove(sf::Vector2f pos) {}
 
     void onKeyPressed(sf::Keyboard::Scancode key) { using Key = sf::Keyboard::Scancode; }
 
